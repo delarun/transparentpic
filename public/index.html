@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#000">
+<title>Фото поверх камеры</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; background: #000; color: #fff; overflow: hidden;
+    font: 15px/1.4 system-ui, sans-serif; overscroll-behavior: none; }
+
+  #stage { position: fixed; inset: 0; touch-action: none; overflow: hidden; }
+  #video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  #video.mirror { transform: scaleX(-1); }
+  #overlay { position: absolute; left: 0; top: 0; transform-origin: 0 0; pointer-events: none;
+    user-select: none; -webkit-user-select: none; max-width: none; }
+
+  #start { position: fixed; inset: 0; display: flex; flex-direction: column; gap: 14px;
+    align-items: center; justify-content: center; text-align: center; padding: 24px; }
+  #start h1 { font-size: 22px; margin: 0; }
+  #start p { margin: 0; opacity: .7; max-width: 340px; }
+
+  #bar { position: fixed; left: 0; right: 0; bottom: 0; display: none; flex-direction: column; gap: 10px;
+    padding: 12px 14px calc(12px + env(safe-area-inset-bottom));
+    background: linear-gradient(transparent, #000c 35%); }
+  .row { display: flex; align-items: center; gap: 10px; }
+  .row input[type=range] { flex: 1; accent-color: #4f7cff; }
+  #val { min-width: 3em; text-align: right; font-variant-numeric: tabular-nums; }
+  .buttons { justify-content: space-between; }
+
+  button, label.btn, a.btn { font: inherit; color: #fff; background: #ffffff26; border: 0; border-radius: 12px;
+    padding: 10px 14px; cursor: pointer; text-decoration: none; backdrop-filter: blur(6px);
+    display: inline-flex; align-items: center; gap: 6px; }
+  .primary { background: #4f7cff !important; }
+  #shoot { width: 64px; height: 64px; border-radius: 50%; background: #fff; border: 4px solid #ffffff80;
+    background-clip: padding-box; padding: 0; }
+  input[type=file] { display: none; }
+
+  #msg { position: fixed; top: calc(12px + env(safe-area-inset-top)); left: 50%; transform: translateX(-50%);
+    background: #000a; padding: 8px 14px; border-radius: 10px; display: none; max-width: 90vw; text-align: center; }
+
+  #result { position: fixed; inset: 0; background: #000e; display: none; flex-direction: column;
+    align-items: center; justify-content: center; gap: 14px; padding: 20px; }
+  #result img { max-width: 100%; max-height: 75vh; border-radius: 8px; }
+  #result .hint { font-size: 13px; opacity: .7; }
+</style>
+</head>
+<body>
+  <div id="stage">
+    <video id="video" autoplay playsinline muted></video>
+    <img id="overlay" alt="" hidden>
+  </div>
+
+  <div id="start">
+    <h1>Фото поверх камеры</h1>
+    <p>Выбери фото: оно наложится на изображение с камеры полупрозрачным слоем.</p>
+    <label class="btn primary">Выбрать фото<input type="file" accept="image/*" class="pick"></label>
+  </div>
+
+  <div id="bar">
+    <div class="row">
+      <span>Видимость фото</span>
+      <input id="alpha" type="range" min="0" max="100" value="50">
+      <span id="val">50%</span>
+    </div>
+    <div class="row buttons">
+      <label class="btn">🖼 Фото<input type="file" accept="image/*" class="pick"></label>
+      <button id="size" title="Вписать фото или растянуть на весь экран">⤢ Размер</button>
+      <button id="shoot" title="Снимок" aria-label="Снимок"></button>
+      <button id="flip" title="Сменить камеру">🔄 Камера</button>
+    </div>
+  </div>
+
+  <div id="msg"></div>
+
+  <div id="result">
+    <img id="shot" alt="снимок">
+    <span class="hint">На телефоне можно долго нажать на снимок и сохранить его.</span>
+    <div class="row">
+      <a class="btn primary" id="save" download="snapshot.png">Скачать</a>
+      <button id="close">Закрыть</button>
+    </div>
+  </div>
+
+<script>
+const $ = id => document.getElementById(id);
+const stage = $('stage'), video = $('video'), overlay = $('overlay'), alpha = $('alpha');
+
+// Положение фото на экране: левый верхний угол (tx, ty) и масштаб k от натурального размера
+let tx = 0, ty = 0, k = 1;
+let facing = 'environment', stream = null, shotUrl = null;
+
+function msg(text, ms = 3000) {
+  const m = $('msg'); m.textContent = text; m.style.display = text ? 'block' : 'none';
+  clearTimeout(msg.t); if (text && ms) msg.t = setTimeout(() => m.style.display = 'none', ms);
+}
+
+function apply() {
+  overlay.style.transform = `translate(${tx}px, ${ty}px) scale(${k})`;
+}
+
+// Вписать (contain) или растянуть (cover) фото по экрану
+function place(mode = 'contain') {
+  const W = stage.clientWidth, H = stage.clientHeight;
+  const w = overlay.naturalWidth, h = overlay.naturalHeight;
+  if (!w || !h) return;
+  k = (mode === 'cover' ? Math.max : Math.min)(W / w, H / h);
+  tx = (W - w * k) / 2; ty = (H - h * k) / 2;
+  apply();
+}
+
+async function startCamera() {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    msg('Браузер не даёт камеру: страница должна быть открыта по https://', 0);
+    return;
+  }
+  stream?.getTracks().forEach(t => t.stop());
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { facingMode: { ideal: facing }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+    });
+  } catch (e) {
+    msg('Нет доступа к камере: ' + e.message, 0);
+    return;
+  }
+  video.srcObject = stream;
+  const s = stream.getVideoTracks()[0].getSettings();
+  // Фронталку показываем зеркально, как в обычном приложении камеры
+  const front = s.facingMode ? s.facingMode === 'user' : facing === 'user';
+  video.classList.toggle('mirror', front);
+  await video.play().catch(() => {});
+}
+
+let urlNow = null;
+function loadPhoto(file) {
+  if (!file) return;
+  if (!file.type.startsWith('image/')) return msg('Это не картинка');
+  if (urlNow) URL.revokeObjectURL(urlNow);
+  urlNow = URL.createObjectURL(file);
+  overlay.onload = () => {
+    overlay.hidden = false;
+    sizeMode = 'contain';
+    place(sizeMode);
+    $('start').style.display = 'none';
+    $('bar').style.display = 'flex';
+    if (!stream) startCamera();
+  };
+  overlay.onerror = () => msg('Не удалось открыть фото');
+  overlay.src = urlNow;
+}
+
+document.querySelectorAll('.pick').forEach(inp => inp.addEventListener('change', e => {
+  loadPhoto(e.target.files[0]); e.target.value = '';
+}));
+
+function setAlpha() {
+  overlay.style.opacity = alpha.value / 100;
+  $('val').textContent = alpha.value + '%';
+}
+alpha.addEventListener('input', setAlpha);
+setAlpha();
+
+// «Размер»: по очереди вписать в экран / растянуть на весь экран
+let sizeMode = 'contain';
+$('size').onclick = () => { sizeMode = sizeMode === 'contain' ? 'cover' : 'contain'; place(sizeMode); };
+$('flip').onclick = () => { facing = facing === 'environment' ? 'user' : 'environment'; startCamera(); };
+
+// Жесты: один палец двигает фото, два пальца масштабируют
+const pts = new Map();
+stage.addEventListener('pointerdown', e => { try { stage.setPointerCapture(e.pointerId); } catch {} pts.set(e.pointerId, { x: e.clientX, y: e.clientY }); });
+stage.addEventListener('pointermove', e => {
+  if (!pts.has(e.pointerId)) return;
+  const before = [...pts.values()].map(p => ({ ...p }));
+  pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  const after = [...pts.values()];
+  if (after.length === 1) {
+    tx += after[0].x - before[0].x; ty += after[0].y - before[0].y;
+  } else {
+    const [a0, b0] = before, [a1, b1] = after;
+    const d0 = Math.hypot(b0.x - a0.x, b0.y - a0.y), d1 = Math.hypot(b1.x - a1.x, b1.y - a1.y);
+    if (d0 < 1) return;
+    const r = d1 / d0;
+    const m0 = { x: (a0.x + b0.x) / 2, y: (a0.y + b0.y) / 2 }, m1 = { x: (a1.x + b1.x) / 2, y: (a1.y + b1.y) / 2 };
+    // точка фото под серединой между пальцами остаётся под ней
+    tx = m1.x - (m0.x - tx) * r; ty = m1.y - (m0.y - ty) * r; k *= r;
+  }
+  apply();
+});
+const up = e => pts.delete(e.pointerId);
+stage.addEventListener('pointerup', up);
+stage.addEventListener('pointercancel', up);
+// Колесо мыши на ПК — масштаб вокруг курсора
+stage.addEventListener('wheel', e => {
+  e.preventDefault();
+  const r = Math.exp(-e.deltaY * 0.0015);
+  tx = e.clientX - (e.clientX - tx) * r; ty = e.clientY - (e.clientY - ty) * r; k *= r;
+  apply();
+}, { passive: false });
+
+// Снимок: видимая часть кадра камеры + фото поверх, ровно как на экране
+$('shoot').onclick = () => {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if (!vw) return msg('Камера ещё не запустилась');
+  const W = stage.clientWidth, H = stage.clientHeight;
+  const s = Math.max(W / vw, H / vh);            // object-fit: cover
+  const ox = (W - vw * s) / 2, oy = (H - vh * s) / 2;
+  const c = document.createElement('canvas');
+  c.width = Math.round(W / s); c.height = Math.round(H / s);
+  const ctx = c.getContext('2d');
+  ctx.save();
+  if (video.classList.contains('mirror')) { ctx.translate(c.width, 0); ctx.scale(-1, 1); }
+  ctx.drawImage(video, ox / s, oy / s, vw, vh);
+  ctx.restore();
+  ctx.globalAlpha = alpha.value / 100;
+  ctx.drawImage(overlay, tx / s, ty / s, overlay.naturalWidth * k / s, overlay.naturalHeight * k / s);
+  c.toBlob(blob => {
+    if (shotUrl) URL.revokeObjectURL(shotUrl);
+    shotUrl = URL.createObjectURL(blob);
+    $('shot').src = shotUrl;
+    const d = new Date(), p = n => String(n).padStart(2, '0');
+    $('save').href = shotUrl;
+    $('save').download = `snapshot_${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}.jpg`;
+    $('result').style.display = 'flex';
+  }, 'image/jpeg', 0.92);
+};
+$('close').onclick = () => $('result').style.display = 'none';
+
+if (!window.isSecureContext) msg('Камера работает только по https:// — открой страницу по https', 0);
+</script>
+</body>
+</html>
